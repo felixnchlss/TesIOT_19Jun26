@@ -9,10 +9,10 @@
 #include "firebase.h"
 
 // --- Konfigurasi WiFi & Waktu ---
-// const char* ssid = "Itel S23"; 
-// const char* password = "snapnaga8gen2";
-const char* ssid = "CEIOT";
-const char* password = "CE-1OT@!";
+ const char* ssid = "Itel S23"; 
+ const char* password = "snapnaga8gen2";
+//const char* ssid = "CEIOT";
+//const char* password = "CE-1OT@!";
 const char* ntpServer  = "pool.ntp.org";
 const long  gmtOffset_sec = 7 * 3600; 
 const int   daylightOffset_sec = 0;
@@ -28,6 +28,12 @@ String tempNIM = "";
 String tempName = "";
 String tempBarcode = "";
 String tempItemName = "";
+
+// --- [BARU] Variabel untuk Timeout & Status Pinjam ---
+unsigned long lastInteractionTime = 0;
+const unsigned long TIMEOUT_DURATION = 25000; // 25 detik
+bool isPendingBorrow = false; // Flag mengingat jika ada alat yang mau dipinjam saat dipaksa check-in
+// -----------------------------------------------------
 
 const int JUMLAH_MENU = 6;
 String menuItems[JUMLAH_MENU] = {
@@ -95,7 +101,7 @@ void drawIdleScreen() {
   tft.setTextFont(4);
   tft.setTextDatum(MC_DATUM);
   
-  // Baris 1: Teks InventorIt (Warna Hijau/Cyan opsional, di sini memakai Kuning agar kontras)
+  // Baris 1: Teks InventorIt
   tft.setTextColor(TFT_YELLOW, TFT_BLACK);
   tft.drawString("InventorIt", tft.width()/2, tft.height()/2 - 50);
   
@@ -112,6 +118,7 @@ void drawIdleScreen() {
   
   detikTerakhir = -1; 
   currentState = IDLE;
+  isPendingBorrow = false; // [BARU] Reset flag setiap kali kembali ke layar awal
 }
 
 void drawPurposeMenu(bool fullRender = false) {
@@ -119,9 +126,9 @@ void drawPurposeMenu(bool fullRender = false) {
   int xTeks = 20;
   int yAwal = 110;
   int jarakY = 32;
-  int xCentang = tft.width() - 20; // Posisi X ujung kanan untuk centang
+  int xCentang = tft.width() - 20;
 
-  // 1. KONDISI AWAL / FULL RENDER: Gambar judul dan list teks menu (Hanya sekali saja)
+  // 1. KONDISI AWAL / FULL RENDER
   if (fullRender || prevIndexMenu == -1) {
     tft.fillScreen(TFT_BLACK);
     tft.setTextFont(4);
@@ -142,7 +149,6 @@ void drawPurposeMenu(bool fullRender = false) {
     tft.drawString("Pilih purpose:", tft.width()/2, 70);
     tft.drawLine(10, 100, tft.width() - 10, 100, TFT_DARKGREY);
 
-    // Menggambar semua teks menu statis dari 1-6 dengan warna putih biasa
     tft.setTextDatum(ML_DATUM);
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
     for (int i = 0; i < JUMLAH_MENU; i++) {
@@ -150,32 +156,27 @@ void drawPurposeMenu(bool fullRender = false) {
       tft.drawString(menuItems[i], xTeks, yTeks);
     }
     
-    // Gambar centang awal di posisi indeks saat ini
     int yTeksAwal = yAwal + (currentSelection * jarakY) + 15;
     tft.setTextDatum(MR_DATUM);
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.drawString("[ V ]", xCentang, yTeksAwal);
     
     prevIndexMenu = currentSelection;
-    return; // Keluar fungsi karena render awal selesai
+    return;
   }
 
-  // 2. KONDISI BERPUTAR (PARTIAL REFRESH): Hanya hapus & gambar ulang centang saja!
+  // 2. KONDISI BERPUTAR (PARTIAL REFRESH)
   if (prevIndexMenu != currentSelection) {
     tft.setTextFont(4);
     
-    // A. Hapus centang lama di baris sebelumnya
     int yKotakLama = yAwal + (prevIndexMenu * jarakY);
-    // Membuat kotak hitam kecil khusus di ujung kanan (lebar 60px cukup untuk menghapus "[ V ]")
     tft.fillRect(tft.width() - 70, yKotakLama, 60, 30, TFT_BLACK);
 
-    // B. Gambar centang baru di baris yang baru dipilih
     int yTeksBaru = yAwal + (currentSelection * jarakY) + 15;
     tft.setTextDatum(MR_DATUM);
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.drawString("[ V ]", xCentang, yTeksBaru);
 
-    // Perbarui state posisi terakhir
     prevIndexMenu = currentSelection;
   }
 }
@@ -207,15 +208,38 @@ void handleRFID(String uid) {
       currentState = SELECT_PURPOSE;
       indexMenu = 0;
       prevIndexMenu = -1;
-      encoder.setCount(0); // Reset hardware counter ke posisi awal
+      encoder.setCount(0);
+      
+      lastInteractionTime = millis(); // [BARU] Mulai hitung mundur menu purpose
+      
       drawPurposeMenu(true);
     }
   } 
   else if (currentState == WAIT_CARD_BORROW) {
-    FB_BorrowItem(tempBarcode, tempItemName, nim, name);
-    drawMessageScreen(name + " (" + nim + ")", "sukses meminjam alat.", "", TFT_PURPLE, TFT_WHITE);
-    delay(3500);
-    drawIdleScreen();
+    // [BARU] Cek apakah mahasiswa sudah Check-In sebelum meminjam
+    if (isCheckedIn) {
+      FB_BorrowItem(tempBarcode, tempItemName, nim, name);
+      drawMessageScreen(name + " (" + nim + ")", "sukses meminjam alat.", "", TFT_PURPLE, TFT_WHITE);
+      delay(3500);
+      drawIdleScreen();
+    } else {
+      // Jika BELUM Check-In, paksa ke menu pemilihan Purpose
+      drawMessageScreen("Belum Check-In!", "Silakan pilih tujuan", "lab (purpose) dahulu", TFT_ORANGE, TFT_BLACK);
+      delay(2500);
+      
+      tempNIM = nim;
+      tempName = name;
+      isPendingBorrow = true; // Tandai bahwa setelah check-in, harus meminjam
+      
+      currentState = SELECT_PURPOSE;
+      indexMenu = 0;
+      prevIndexMenu = -1;
+      encoder.setCount(0);
+      
+      lastInteractionTime = millis(); // [BARU] Reset timeout hitung mundur menu purpose
+      
+      drawPurposeMenu(true);
+    }
   }
 }
 
@@ -254,6 +278,9 @@ void handleBarcode(String barcode) {
     tempBarcode = barcode;
     tempItemName = itemName;
     currentState = WAIT_CARD_BORROW;
+    
+    lastInteractionTime = millis(); // [BARU] Mulai timeout menunggu kartu 25 detik
+    
     drawMessageScreen(itemName, "silakan scan kartu", "untuk meminjam alat", TFT_BLUE, TFT_WHITE);
   }
 }
@@ -263,7 +290,7 @@ void setup() {
 
   tft.init();
   encoder.attachSingleEdge(PIN_ENCODER_A, PIN_ENCODER_B);
-  tft.setRotation(3); // Ubah ke 3 jika posisi layar fisik terbalik
+  tft.setRotation(3);
   drawMessageScreen("", "Connecting WiFi...", "", TFT_BLACK, TFT_WHITE);
 
   WiFi.begin(ssid, password);
@@ -275,14 +302,11 @@ void setup() {
   nfc.begin();
   if (nfc.getFirmwareVersion()) nfc.SAMConfig(); 
 
-  // --- WAJIB TAMBAHKAN KEMBALI 2 BARIS INI ---
   pinMode(PIN_ENCODER_A, INPUT_PULLUP);
   pinMode(PIN_ENCODER_B, INPUT_PULLUP);
-  // ------------------------------------------
   
   pinMode(PIN_TOMBOL, INPUT_PULLUP);
 
-  // Hubungkan ke hardware counter setelah pin dipastikan mendapat Pull-Up
   encoder.attachHalfQuad(PIN_ENCODER_A, PIN_ENCODER_B);
   encoder.setCount(0); 
 
@@ -295,30 +319,32 @@ void setup() {
 void loop() {
   tampilkanJam();
 
-if (currentState == SELECT_PURPOSE) {
-    // Variable statis untuk menyimpan waktu terakhir menu digeser
+  // [BARU] Pengecekan Timeout 25 Detik
+  if ((currentState == SELECT_PURPOSE || currentState == WAIT_CARD_BORROW) && (millis() - lastInteractionTime >= TIMEOUT_DURATION)) {
+    drawMessageScreen("Waktu Habis!", "Aksi Dibatalkan", "Kembali ke awal", TFT_RED, TFT_WHITE);
+    delay(2000);
+    drawIdleScreen(); // Kembali ke idle dan reset state
+  }
+
+  if (currentState == SELECT_PURPOSE) {
     static unsigned long lastEncoderMoveTime = 0;
     unsigned long currentMillis = millis();
 
-    // Membaca pergeseran pulsa dari hardware encoder
     long newCount = encoder.getCount();
     
-    // DELAY DEBOUNCE: Hanya respon jika sudah melewati 150 ms dari geseran terakhir
-    // Kamu bisa menaikkan angka 150 ke 200 atau 250 jika dirasa masih kurang lambat
     if (abs(newCount) >= 1 && (currentMillis - lastEncoderMoveTime >= 150)) { 
-      
       if (newCount < 0) { 
-        indexMenu++; // Clockwise -> Ke bawah
+        indexMenu++; 
         if (indexMenu >= JUMLAH_MENU) indexMenu = 0;
       } else {
-        indexMenu--; // Counter-Clockwise -> Ke atas
+        indexMenu--; 
         if (indexMenu < 0) indexMenu = JUMLAH_MENU - 1;
       }
       
-      encoder.setCount(0); // Reset hardware counter ke nol
-      lastEncoderMoveTime = currentMillis; // Update waktu pergeseran terakhir
+      encoder.setCount(0); 
+      lastEncoderMoveTime = currentMillis; 
+      lastInteractionTime = currentMillis; // [BARU] Refresh/Reset timeout saat knob diputar
     } else if (currentMillis - lastEncoderMoveTime < 150) {
-      // Jika diputar terlalu cepat sebelum 150ms, abaikan sisa pulsanya agar tidak menumpuk
       encoder.setCount(0); 
     }
 
@@ -334,11 +360,19 @@ if (currentState == SELECT_PURPOSE) {
         int selectedPurpose = indexMenu + 1; 
         String tanggalHariIni = getDateStr(); 
         
+        // Catat Attendance/Check-In ke DB
         FB_SetAttendance(tempNIM, true, selectedPurpose, tanggalHariIni);
         
-        drawMessageScreen("Sukses!", "Data Tersimpan", "", TFT_DARKGREEN, TFT_WHITE);
-        delay(2000); 
-        drawIdleScreen(); 
+        // [BARU] Otomatis pinjamkan alat jika asalnya dari scan barcode sebelum check-in
+        if (isPendingBorrow) {
+          FB_BorrowItem(tempBarcode, tempItemName, tempNIM, tempName);
+          drawMessageScreen("Check-In & Pinjam", "Sukses!", tempItemName, TFT_DARKGREEN, TFT_WHITE);
+        } else {
+          drawMessageScreen("Sukses!", "Data Tersimpan", "", TFT_DARKGREEN, TFT_WHITE);
+        }
+        
+        delay(2500); 
+        drawIdleScreen(); // Ini akan otomatis mereset isPendingBorrow menjadi false
         while(digitalRead(PIN_TOMBOL) == LOW); 
       }
     }
